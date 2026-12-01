@@ -1,5 +1,9 @@
+import io
 from datetime import date, datetime
-from flask import Blueprint, jsonify, request, current_app, session, Response
+from flask import Blueprint, jsonify, request, current_app, session, send_file
+from openpyxl import Workbook
+from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+from openpyxl.utils import get_column_letter
 from app import db
 from app.auth.decorators import login_required
 from sqlalchemy import text
@@ -7,6 +11,90 @@ from app.utils.helpers.base_format import fmt_date, as_of_date, format_threshold
 from app.utils.helpers.shared_helpers import _fetch_ratio_rows, _ratio_title
 
 master_data_ratio_bp = Blueprint('master_data_ratio', __name__, url_prefix='/MasterData')
+
+RATIO_EXPORT_COLUMNS = [
+    ('No.',                   None,           6),
+    ('As of',                 'as_of',        16),
+    ('Remark',                'remark_desc',  18),
+    ('Actual',                'actual',       22),
+    ('Threshold Level (OJK)', 'ojk',          24),
+    ('Create By',             'created_by',   24),
+    ('Create Date',           'created_date', 13),
+    ('Update By',             'update_by',    24),
+    ('Update Date',           'update_date',  13),
+]
+
+def _build_ratio_excel(title: str, tahun: str, data: list) -> io.BytesIO:
+    col_count = len(RATIO_EXPORT_COLUMNS)
+    last_col = get_column_letter(col_count)
+    thin = Side(style='thin', color='000000')
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    font = Font(name='Tahoma', size=9)
+    bold = Font(name='Tahoma', size=9, bold=True)
+    header_fill = PatternFill('solid', fgColor='F0F0F0')
+    center = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Actual Ratio'
+
+    ws.merge_cells(f'A1:{last_col}1')
+    ws['A1'] = title
+    ws['A1'].font = Font(name='Tahoma', size=15, bold=True)
+    ws['A1'].alignment = Alignment(horizontal='center', vertical='center')
+    ws.row_dimensions[1].height = 24
+
+    ws.merge_cells(f'A2:{last_col}2')
+    ws['A2'] = f'Period {tahun}'
+    ws['A2'].font = Font(name='Tahoma', size=10, bold=True)
+    ws['A2'].alignment = Alignment(horizontal='center')
+
+    top, sub_row = 4, 5
+    for idx, (label, _, width) in enumerate(RATIO_EXPORT_COLUMNS, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+        for r in (top, sub_row):
+            cell = ws.cell(row=r, column=idx)
+            cell.font = bold
+            cell.fill = header_fill
+            cell.border = border
+            cell.alignment = center
+        if idx in (4, 5):
+            ws.cell(row=sub_row, column=idx, value=label)
+        else:
+            ws.cell(row=top, column=idx, value=label)
+            ws.merge_cells(start_row=top, start_column=idx, end_row=sub_row, end_column=idx)
+    ws.cell(row=top, column=4, value='Amount / Category')
+    ws.merge_cells(start_row=top, start_column=4, end_row=top, end_column=5)
+
+    first_data = sub_row + 1
+    if data:
+        for no, record in enumerate(data, start=1):
+            row = first_data + no - 1
+            for c_idx, (_, key, _) in enumerate(RATIO_EXPORT_COLUMNS, start=1):
+                value = no if key is None else (record.get(key) or '')
+                cell = ws.cell(row=row, column=c_idx, value=value)
+                cell.font = font
+                cell.border = border
+                cell.alignment = center
+    else:
+        ws.merge_cells(f'A{first_data}:{last_col}{first_data}')
+        cell = ws.cell(row=first_data, column=1, value='Data Not Found')
+        cell.font = Font(name='Tahoma', size=12, bold=True, color='EE0000')
+        cell.alignment = Alignment(horizontal='center')
+        for c_idx in range(1, col_count + 1):
+            ws.cell(row=first_data, column=c_idx).border = border
+
+    ws.freeze_panes = f'A{first_data}'
+    ws.print_title_rows = f'{top}:{sub_row}'
+    ws.page_setup.orientation = 'landscape'
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output
 
 @master_data_ratio_bp.route('/actual-ratio/options')
 @login_required
@@ -390,52 +478,20 @@ def print_ratio():
     tahun = request.args.get('tahun', '').strip()
 
     if not ratio or not tahun:
-        return "ratio and tahun are required", 400
+        return jsonify({"error": "ratio and tahun are required"}), 400
 
     try:
         title = _ratio_title(ratio)
         data  = _fetch_ratio_rows(ratio, tahun)
+        keys  = ("as_of", "remark_desc", "actual", "ojk", "created_by", "created_date", "update_by", "update_date")
+        return jsonify({
+            "title": title,
+            "tahun": tahun,
+            "data":  [{k: str(r.get(k) or "") for k in keys} for r in data],
+        })
     except Exception as e:
         current_app.logger.exception("Print error")
-        return str(e), 500
-
-    rows_html = ""
-    for i, r in enumerate(data, 1):
-        rows_html += f"""
-        <tr align='center' style='font-size:12px;'>
-            <td>{i}</td><td>{r['as_of']}</td><td>{r['remark_desc']}</td>
-            <td>{r['actual']}</td><td>{r['ojk']}</td>
-            <td>{r['created_by']}</td><td>{r['created_date']}</td>
-            <td>{r['update_by']}</td><td>{r['update_date']}</td>
-        </tr>"""
-
-    html = f"""<!DOCTYPE html><html><head>
-    <style>
-        body {{ font-family: Arial, sans-serif; font-size: 12px; }}
-        table {{ border-collapse: collapse; width: 100%; }}
-        td, th {{ border: 1px solid #000; padding: 3px 6px; }}
-        th {{ background: #e0e0e0; font-weight: bold; }}
-    </style></head><body>
-    <center>
-        <span style='font-size:14pt; font-weight:bold;'>{title}</span><br>
-        <span style='font-size:12pt;'>Period {tahun}</span>
-    </center><br>
-    <table>
-        <tr align='center' style='font-size:12px; font-weight:bold;'>
-            <td rowspan='2'>No.</td><td rowspan='2'>As of</td><td rowspan='2'>Remark</td>
-            <td colspan='2'>Amount / Category</td>
-            <td rowspan='2'>Create By</td><td rowspan='2'>Create Date</td>
-            <td rowspan='2'>Update By</td><td rowspan='2'>Update Date</td>
-        </tr>
-        <tr align='center' style='font-size:12px; font-weight:bold;'>
-            <td>Actual</td><td>Threshold Level (OJK)</td>
-        </tr>
-        {rows_html}
-    </table>
-    <script>window.print();</script>
-    </body></html>"""
-
-    return Response(html, mimetype="text/html")
+        return jsonify({"error": str(e)}), 500
 
 @master_data_ratio_bp.route('/actual-ratio/export')
 @login_required
@@ -444,47 +500,17 @@ def export_ratio():
     tahun = request.args.get('tahun', '').strip()
 
     if not ratio or not tahun:
-        return "ratio and tahun are required", 400
+        return jsonify({"error": "ratio and tahun are required"}), 400
 
     try:
         title = _ratio_title(ratio)
         data  = _fetch_ratio_rows(ratio, tahun)
+        return send_file(
+            _build_ratio_excel(title, tahun, data),
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            as_attachment=True,
+            download_name='Actual Ratio.xlsx',
+        )
     except Exception as e:
         current_app.logger.exception("Export error")
-        return str(e), 500
-
-    rows_html = ""
-    for i, r in enumerate(data, 1):
-        rows_html += f"""
-        <tr align='center' style='font-size:12px;'>
-            <td>{i}</td><td>{r['as_of']}</td><td>{r['remark_desc']}</td>
-            <td>{r['actual']}</td><td>{r['ojk']}</td>
-            <td>{r['created_by']}</td><td>{r['created_date']}</td>
-            <td>{r['update_by']}</td><td>{r['update_date']}</td>
-        </tr>"""
-
-    html = f"""<center>
-    <span style='font-size:15px; font-weight:bold'>{title}</span><br>
-    <span style='font-size:15px;'>Period {tahun}</span>
-    </center>
-    <table width='100%' border='1' cellpadding='0' cellspacing='0' style='border-collapse:collapse;'>
-        <tr align='center' style='font-size:12px;'>
-            <td rowspan='2'><b>No.</b></td><td rowspan='2'><b>As of</b></td><td rowspan='2'><b>Remark</b></td>
-            <td colspan='2'><b>Amount / Category</b></td>
-            <td rowspan='2'><b>Create By</b></td><td rowspan='2'><b>Create Date</b></td>
-            <td rowspan='2'><b>Update By</b></td><td rowspan='2'><b>Update Date</b></td>
-        </tr>
-        <tr align='center' style='font-size:12px;'>
-            <td><b>Actual</b></td><td><b>Threshold Level (OJK)</b></td>
-        </tr>
-        {rows_html}
-    </table>"""
-
-
-    filename = f"Actual Ratio.xls"
-    headers = {
-        "Content-Disposition": f'attachment; filename="{filename}"',
-        "Content-Type": "application/vnd.ms-excel",
-    }
-    
-    return Response(html, headers=headers)
+        return jsonify({"error": str(e)}), 500

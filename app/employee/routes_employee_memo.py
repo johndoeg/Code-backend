@@ -19,6 +19,11 @@ def _s(value) -> str:
         return ""
     return str(value).strip()
 
+def _flag(value) -> str:
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return "1" if _s(value).upper() in ("1", "TRUE", "Y", "YES") else "0"
+
 def _ddmm_to_iso(v: str) -> str:
     v = _s(v)
     if not v:
@@ -271,9 +276,9 @@ def get_memo_detail(memo_id: str):
             "position_id": _s(row["Position_Id"]),
             "memo_type": _s(row["memo_type"]),
             "memo_date": _s(row["memo_date"]),
-            "facility_laptop": _s(row["facility_laptop"]) or "0",
-            "facility_email": _s(row["facility_email"]) or "0",
-            "facility_app": _s(row["facility_app"]) or "0",
+            "facility_laptop": _flag(row["facility_laptop"]),
+            "facility_email": _flag(row["facility_email"]),
+            "facility_app": _flag(row["facility_app"]),
             "new_branch": _s(row["new_branch"]),
             "new_position": _s(row["new_position"]),
             "email_offdate": _s(row["email_offdate"]),
