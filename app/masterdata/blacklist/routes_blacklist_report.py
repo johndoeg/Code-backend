@@ -51,7 +51,6 @@ _SELECT_COLS = """
         mw.CreateDate AS CreateDate,
         mw.Flagdel    AS Flagdel,
         mw.DeleteBy   AS DeleteBy,
-        mw.attachment AS Attachment,
         cf.LESSEE_TP  AS LesseeType
 """
 
@@ -120,7 +119,6 @@ def _serialize_row(r: dict, no: int) -> dict:
         'create_date': _fmt_date(r.get('CreateDate')),
         'status': 'Deleted' if is_deleted else 'Active',
         'delete_by': (r.get('DeleteBy') or '-') if is_deleted else '-',
-        'attachment': r.get('Attachment') or None,
         'lessee_type': lessee_type,
     }
 
@@ -179,14 +177,13 @@ _XLS_COLUMNS = [
     ('Customer Name', 'name'),
     ('Customer Number', 'customer_no'),
     ('Address', 'address'),
-    ('No Identitas', 'identitas'),
+    ('ID Card', 'identitas'),
     ('Phone', 'phone'),
     ('Reason', 'reason'),
     ('Create By', 'create_user'),
     ('Create Date', 'create_date'),
     ('Status', 'status'),
     ('Delete By', 'delete_by'),
-    ('Attachment', 'attachment'),
 ]
 _LAST_COL = get_column_letter(len(_XLS_COLUMNS))
 
@@ -249,12 +246,10 @@ def _build_excel(rows: list[dict], as_of: date, search_desc: str, view_desc: str
     buf.seek(0)
     return buf.read()
 
-_WORD_HEADERS = ['No', 'Customer Name', 'Customer Number', 'Address', 'No Identitas',
-                  'Phone', 'Reason', 'Create By', 'Create Date', 'Status', 'Delete By',
-                  'Attachment']
+_WORD_HEADERS = ['No', 'Customer Name', 'Customer Number', 'Address', 'ID Card',
+                  'Phone', 'Reason', 'Create By', 'Create Date', 'Status', 'Delete By']
 _WORD_KEYS = ['no', 'name', 'customer_no', 'address', 'identitas', 'phone', 'reason',
-              'create_user', 'create_date', 'status', 'delete_by', 'attachment']
-
+              'create_user', 'create_date', 'status', 'delete_by']
 
 def _build_word(rows: list[dict], as_of: date, search_desc: str, view_desc: str) -> bytes:
     doc = Document()

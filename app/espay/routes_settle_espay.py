@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import datetime
 
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import text
@@ -22,6 +22,15 @@ def _read_id_trans(source) -> str:
 
 def _s(v) -> str:
     return "" if v is None else str(v)
+
+def _parse_payment_dt(raw: str):
+    value = raw.strip().replace('T', ' ')
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
 
 @settle_espay_bp.route('/list', methods=['GET'])
 @login_required
@@ -108,17 +117,15 @@ def update_payment():
         return jsonify({"error": "Payment Date is required"}), 400
     if not debit_from:
         return jsonify({"error": "Debit From is required"}), 400
-    try:
-        payment_date: date = datetime.strptime(pay_raw[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return jsonify({"error": "Invalid Payment Date"}), 400
+    payment_date = _parse_payment_dt(pay_raw)
+    if payment_date is None:
+        return jsonify({"error": "Invalid Payment Date, date and time are required"}), 400
 
     try:
         va = db.session.execute(text(
             "SELECT TOP 1 Bank_Code FROM ESPAY_Generate_VA WITH (NOLOCK) WHERE va_number = :va"),
             {"va": debit_from}).fetchone()
-        if not va:
-            return jsonify({"error": f"VA number {debit_from} not found"}), 400
+        bank_code = va.Bank_Code if va else None
 
         res = db.session.execute(text(f"""
             UPDATE e SET PAYMENT_DATE = :pd, PAYMENT_REF = :ref,
@@ -128,7 +135,7 @@ def update_payment():
               AND EXISTS (SELECT 1 FROM BGHISTORY h WITH (NOLOCK)
                           WHERE h.LEASE_NO = e.LEASE_NO AND h.[PERIOD] = e.[PERIOD] AND {_LIKE})
         """), {"pd": payment_date, "ref": id_trans, "df": debit_from,
-               "bank": va.Bank_Code, "p": _prefix_pattern(id_trans)})
+               "bank": bank_code, "p": _prefix_pattern(id_trans)})
         updated = res.rowcount
         db.session.commit()
         return jsonify({"message": "UPDATE SUCCESSFUL", "updated": updated}), 200

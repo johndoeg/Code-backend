@@ -13,6 +13,7 @@ from app.utils.helpers.shared_helpers import _strip_special
 blacklist_bp = Blueprint('blacklist', __name__, url_prefix='/MasterData')
 
 MAX_PAGE_LIMIT = 200
+ENTRY_RIGHTS = ('9', '3')
 
 OS_CODE_ALLOWED = {
     'CO': ('CO01', 'CO02'),
@@ -51,6 +52,22 @@ REASON_RULES = {
 REASON_LOCKED = '4'
 REASON_OTHER = '5'
 REASON_PROBLEM_SINCE = '2'
+MARRIED_CODES = ('M', 'O')
+
+FIELD_LIMITS = (
+    ('Name', 'name', 100),
+    ('Address', 'address', 250),
+    ('Phone', 'phone', 60),
+    ('ID Card No.', 'id_card', 30),
+    ('NPWP', 'npwp', 30),
+    ('Spouse Name', 'spouse_name', 100),
+    ('Spouse ID Card No.', 'spouse_idcard', 30),
+    ("Mother's Maiden Name", 'mother', 50),
+    ('Contact Person Name', 'contact_person', 100),
+    ('Contact Person Address', 'contact_address', 250),
+    ('Reason Other', 'reason_other', 500),
+    ('Remark', 'remark', 5000),
+)
 
 PR_NAME_PATTERN = re.compile(r'^[a-zA-Z., ]*$')
 
@@ -67,25 +84,33 @@ WHERE_NAME_DOB = (
 
 _caforg_identity_cache = None
 
-
 def _s(value) -> str:
     if value is None:
         return ''
     return str(value).strip()
 
+def _akses() -> str:
+    return _s(session.get("akses", "9")) or "9"
+
+def _accesslevel() -> str:
+    return _s(session.get("accesslevel", "")).upper()
+
+def _can_create() -> bool:
+    return _akses() in ENTRY_RIGHTS
+
+def _can_edit() -> bool:
+    akses = _akses()
+    return akses == '3' or (akses == '9' and _accesslevel() != 'CMO')
 
 def _alnum(value: str) -> str:
     return re.sub(r'[^a-zA-Z0-9]', '', value or '')
-
 
 def _is_other_position(desc) -> bool:
     d = (desc or '').lower()
     return 'other' in d or 'lain' in d
 
-
 def _wl_label(flag: str) -> str:
     return 'Watchlist' if flag == 'W' else 'Blacklist'
-
 
 def _wl_find(where: str, params: dict, exclude_no=None) -> str:
     sql = (
@@ -99,7 +124,6 @@ def _wl_find(where: str, params: dict, exclude_no=None) -> str:
     row = db.session.execute(text(sql), bind).fetchone()
     return _s(row.Flag_Type) if row else ''
 
-
 def _caforg_exists(where: str, params: dict, exclude_no=None) -> bool:
     sql = "SELECT TOP 1 MANAGEMENT_NM FROM CAFORGSTRUCT_Blacklist WITH (NOLOCK) WHERE " + where
     bind = dict(params)
@@ -107,7 +131,6 @@ def _caforg_exists(where: str, params: dict, exclude_no=None) -> bool:
         sql += " AND ISNULL(McmoWatchlistID, 0) <> :exclude_no"
         bind['exclude_no'] = exclude_no
     return db.session.execute(text(sql), bind).fetchone() is not None
-
 
 def _caforg_id_is_identity() -> bool:
     global _caforg_identity_cache
@@ -118,13 +141,17 @@ def _caforg_id_is_identity() -> bool:
         _caforg_identity_cache = bool(row and row.is_ident == 1)
     return _caforg_identity_cache
 
-
 def _other_position_ids() -> set:
     rows = db.session.execute(
         text("SELECT ID_OS_POSITION, [DESC] FROM MSTOS_POSITION WITH (NOLOCK)")
     ).fetchall()
     return {_s(r.ID_OS_POSITION) for r in rows if _is_other_position(r.DESC)}
 
+def _marital_options() -> list:
+    rows = db.session.execute(
+        text("SELECT Marital, Name FROM MSTMARITAL WITH (NOLOCK) ORDER BY Marital")
+    ).fetchall()
+    return [{"value": _s(r.Marital), "label": _s(r.Name)} for r in rows if _s(r.Marital)]
 
 def _parse_past_date(raw: str, errors: list, message: str):
     raw = _s(raw)
@@ -140,7 +167,6 @@ def _parse_past_date(raw: str, errors: list, message: str):
         return None
     return parsed
 
-
 def _load_payload():
     try:
         data = json.loads(request.form.get('data', '{}'))
@@ -148,13 +174,13 @@ def _load_payload():
         return None
     return data if isinstance(data, dict) else None
 
-
 def _errors_response(errors: list):
     return jsonify({"error": " ".join(errors), "errors": errors}), 400
 
-
 def _read_fields(data: dict, customer_type: str) -> dict:
     is_pr = customer_type == 'PR'
+    marital_status = _s(data.get('marital_status')).upper() if is_pr else ''
+    has_spouse = marital_status in MARRIED_CODES
     return {
         'name': _s(data.get('name')),
         'address': _s(data.get('address')),
@@ -162,10 +188,11 @@ def _read_fields(data: dict, customer_type: str) -> dict:
         'npwp': _strip_special(_s(data.get('npwp'))) or '',
         'id_card': _s(data.get('id_card')) if is_pr else '',
         'dob': _s(data.get('dob')) if is_pr else _s(data.get('establishment_date')),
-        'spouse_name': _s(data.get('spouse_name')) if is_pr else '',
-        'spouse_idcard': _s(data.get('spouse_idcard')) if is_pr else '',
-        'spouse_dob': _s(data.get('spouse_dob')) if is_pr else '',
+        'spouse_name': _s(data.get('spouse_name')) if has_spouse else '',
+        'spouse_idcard': _s(data.get('spouse_idcard')) if has_spouse else '',
+        'spouse_dob': _s(data.get('spouse_dob')) if has_spouse else '',
         'mother': _s(data.get('mother')) if is_pr else '',
+        'marital_status': marital_status,
         'contact_person': '' if is_pr else _s(data.get('contact_person')),
         'contact_address': '' if is_pr else _s(data.get('contact_address')),
         'lessee_cat': '' if is_pr else _s(data.get('lessee_cat')),
@@ -173,7 +200,6 @@ def _read_fields(data: dict, customer_type: str) -> dict:
         'reason_other': _s(data.get('reason_other')),
         'remark': _s(data.get('remark')),
     }
-
 
 def _read_members(raw, customer_type: str) -> list:
     rows = []
@@ -204,7 +230,6 @@ def _read_members(raw, customer_type: str) -> list:
             'npwp': npwp,
         })
     return rows
-
 
 def _validate_members(members: list, lessee_cat: str, exclude_no=None) -> list:
     errors = []
@@ -249,7 +274,6 @@ def _validate_members(members: list, lessee_cat: str, exclude_no=None) -> list:
 
     return errors
 
-
 def _validate(f: dict, customer_type: str, members: list, mode: str,
               exclude_no=None, locked_category: str = '') -> tuple:
     errors, date_errors = [], []
@@ -290,11 +314,37 @@ def _validate(f: dict, customer_type: str, members: list, mode: str,
     if not f['address']:
         errors.append("Address must not empty")
 
-    if not is_pr and not f['lessee_cat']:
-        errors.append("Company Profile must not empty")
+    if is_pr:
+        if not f['dob']:
+            errors.append("Date of Birth must not empty")
 
-    if not is_pr and not f['npwp']:
-        errors.append("NPWP must not empty")
+        if not f['mother']:
+            errors.append("Mother's Maiden Name must not empty")
+
+        if not f['marital_status']:
+            errors.append("Marital Status must not empty")
+        elif f['marital_status'] not in {o['value'] for o in _marital_options()}:
+            errors.append("Marital Status not valid")
+        elif f['marital_status'] in MARRIED_CODES:
+            if not f['spouse_name']:
+                errors.append("Spouse Name must not empty")
+            if not f['spouse_idcard']:
+                errors.append("Spouse ID Card No. must not empty")
+            if not f['spouse_dob']:
+                errors.append("Spouse Date of Birth must not empty")
+    else:
+        if not f['lessee_cat']:
+            errors.append("Company Profile must not empty")
+
+        if not f['npwp']:
+            errors.append("NPWP must not empty")
+
+        if not f['dob']:
+            errors.append("Establishment Date must not empty")
+
+    for label, key, limit in FIELD_LIMITS:
+        if len(f[key]) > limit:
+            errors.append(f"{label} exceeds {limit} characters")
 
     rules = REASON_RULES[mode]
     category = f['reason_category']
@@ -312,7 +362,6 @@ def _validate(f: dict, customer_type: str, members: list, mode: str,
         errors += _validate_members(members, f['lessee_cat'], exclude_no)
 
     return errors, dob, spouse_dob
-
 
 def _save_members(blacklist_no: int, customer_type: str, lessee_cat: str, members: list, replace: bool) -> None:
     if replace:
@@ -356,12 +405,10 @@ def _save_members(blacklist_no: int, customer_type: str, lessee_cat: str, member
             "idc": m['id_card'] or None,
         })
 
-
 def _check_response(flag: str, subject: str):
     if not flag:
         return jsonify({"ok": True, "message": ""})
     return jsonify({"ok": False, "message": f"{subject} exist in {_wl_label(flag)}"})
-
 
 @blacklist_bp.route('/blacklist/options')
 @login_required
@@ -402,13 +449,13 @@ def get_options():
                 for prefix, codes in OS_CODE_ALLOWED.items()
             },
             "positions": positions,
+            "marital_statuses": _marital_options(),
             "current_user": session.get("username", ""),
             "today": date.today().strftime("%d-%m-%Y"),
         })
     except Exception as e:
         current_app.logger.exception("Options error")
         return jsonify({"error": str(e)}), 500
-
 
 @blacklist_bp.route('/blacklist/equip-types')
 @login_required
@@ -424,7 +471,6 @@ def get_equip_types():
 
     return jsonify([{"value": r.TYPE, "label": r.TYPE_NM} for r in rows])
 
-
 @blacklist_bp.route('/blacklist/validate/id-card')
 @login_required
 def validate_id_card():
@@ -437,7 +483,6 @@ def validate_id_card():
     except Exception as e:
         current_app.logger.exception("Validate ID card error")
         return jsonify({"error": str(e)}), 500
-
 
 @blacklist_bp.route('/blacklist/validate/npwp')
 @login_required
@@ -452,7 +497,6 @@ def validate_npwp():
         current_app.logger.exception("Validate NPWP error")
         return jsonify({"error": str(e)}), 500
 
-
 @blacklist_bp.route('/blacklist/validate/spouse-id-card')
 @login_required
 def validate_spouse_id_card():
@@ -465,7 +509,6 @@ def validate_spouse_id_card():
     except Exception as e:
         current_app.logger.exception("Validate spouse ID card error")
         return jsonify({"error": str(e)}), 500
-
 
 @blacklist_bp.route('/blacklist/validate/spouse-dob')
 @login_required
@@ -484,7 +527,6 @@ def validate_spouse_dob():
     except Exception as e:
         current_app.logger.exception("Validate spouse DOB error")
         return jsonify({"error": str(e)}), 500
-
 
 @blacklist_bp.route('/blacklist/list')
 @login_required
@@ -541,11 +583,10 @@ def get_list():
             for r in rows
         ]
 
-        return jsonify({"rows": data, "total": total, "page": page, "limit": limit})
+        return jsonify({"rows": data, "total": total, "page": page, "limit": limit, "akses": _akses()})
     except Exception as e:
         current_app.logger.exception("List error")
         return jsonify({"error": str(e)}), 500
-
 
 @blacklist_bp.route('/blacklist/<int:no>')
 @login_required
@@ -631,10 +672,11 @@ def get_blacklist(no):
         current_app.logger.exception("Get blacklist error")
         return jsonify({"error": str(e)}), 500
 
-
 @blacklist_bp.route('/blacklist', methods=['POST'])
 @login_required
 def create_blacklist():
+    if not _can_create():
+        return jsonify({"error": "You are not allowed to add Blacklist data"}), 403
     try:
         username = session.get("username", "")
 
@@ -705,10 +747,11 @@ def create_blacklist():
         current_app.logger.exception("Create blacklist error")
         return jsonify({"error": str(e)}), 500
 
-
 @blacklist_bp.route('/blacklist/<int:no>', methods=['PUT'])
 @login_required
 def update_blacklist(no):
+    if not _can_edit():
+        return jsonify({"error": "You are not allowed to edit Blacklist data"}), 403
     try:
         username = session.get("username", "")
 
