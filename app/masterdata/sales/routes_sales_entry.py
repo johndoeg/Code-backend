@@ -2,7 +2,7 @@ from flask import Blueprint, jsonify, request, current_app, session, redirect
 from app import db
 from app.auth.decorators import login_required
 from sqlalchemy import text
-from datetime import datetime
+from datetime import datetime, date
 import re
 from werkzeug.utils import secure_filename as _sf
 from app.utils.helpers.aws_helpers import build_key, upload_fileobj, delete_object, _aws_presign
@@ -35,12 +35,79 @@ def _combo(cat, extra_where=""):
     ), {"c": cat}).mappings().all()
     return [{"value": r["VALUE"], "label": r["DESC_VALUE"]} for r in rows]
 
-def _uname(emp_id):
+def _s(value) -> str:
+    return "" if value is None else str(value).strip()
+
+def _flag(value, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    v = _s(value).upper()
+    if v in ("1", "TRUE", "Y", "YES"):
+        return "1"
+    if v in ("0", "FALSE", "N", "NO"):
+        return "0"
+    return default
+
+def _display_user(value) -> str:
+    v = _s(value)
+    if not v:
+        return ""
     row = db.session.execute(
-        text("SELECT USERNAME FROM APP_USRMST WITH(NOLOCK) WHERE EMPLOYEE_ID=:e"),
-        {"e": emp_id}
+        text("SELECT TOP 1 USERNAME FROM APP_USRMST WITH(NOLOCK) WHERE EMPLOYEE_ID=:e"),
+        {"e": v}
     ).first()
-    return row[0] if row else ""
+    return _s(row[0]) or v if row else v
+
+def _tax_defaults(npwp_type: str):
+    if npwp_type == "PT":
+        return "2", "2"
+    if npwp_type:
+        return "1", ""
+    return "", ""
+
+_BANK_SELECT = """
+    SELECT ba.Acc_NO, ba.Acc_Name, ba.Acc_Bank, ba.Acc_BankBranch,
+           ba.BeneficiaryType, ba.ResidentStatus, ba.[Default],
+           b.[DESC] AS bank_name,
+           mc1.DESC_VALUE AS ben_type_label,
+           mc2.DESC_VALUE AS res_status_label
+    FROM BeneficiaryAccount ba WITH(NOLOCK)
+        LEFT JOIN UMFBANK b WITH(NOLOCK) ON ba.Acc_Bank=b.BANK_CODE
+        LEFT JOIN MSTCOMBO mc1 WITH(NOLOCK)
+            ON mc1.VALUE=ba.BeneficiaryType AND mc1.CAT_VALUE='BENEFICIARY_TYPE'
+        LEFT JOIN MSTCOMBO mc2 WITH(NOLOCK)
+            ON mc2.VALUE=ba.ResidentStatus AND mc2.CAT_VALUE='RESIDENT_STATUS'
+    WHERE ba.BeneficiaryID=:sno AND ba.AccountType='C' AND ba.Category='SALES'
+    ORDER BY ba.[Default] DESC, ba.Acc_NO
+"""
+
+def _load_banks(sales_no: str) -> list:
+    rows = db.session.execute(text(_BANK_SELECT), {"sno": sales_no}).mappings().all()
+    return [{
+        "acc_no":           _s(r["Acc_NO"]),
+        "acc_name":         r["Acc_Name"]         or "",
+        "bank":             _s(r["Acc_Bank"]),
+        "bank_name":        r["bank_name"]        or "",
+        "bank_branch":      r["Acc_BankBranch"]   or "",
+        "beneficiary_type": _s(r["BeneficiaryType"]),
+        "ben_type_label":   r["ben_type_label"]   or "",
+        "resident_status":  _s(r["ResidentStatus"]),
+        "res_status_label": r["res_status_label"] or "",
+        "is_default":       _flag(r["Default"]) == "1",
+    } for r in rows]
+
+def _unset_default(beneficiary_id: str, keep_acc: str = "") -> None:
+    sql = (
+        "UPDATE BeneficiaryAccount SET [Default]=0 "
+        "WHERE BeneficiaryID=:bid AND Category='SALES' AND AccountType='C'"
+    )
+    params = {"bid": beneficiary_id}
+    if keep_acc:
+        sql += " AND Acc_NO<>:keep"
+        params["keep"] = keep_acc
+    db.session.execute(text(sql), params)
 
 def _broker_type(sales_no):
     row = db.session.execute(text(
@@ -49,6 +116,107 @@ def _broker_type(sales_no):
     ), {"s": sales_no}).first()
     v = (row[0] or "").strip() if row else ""
     return "PR" if v == "00" else v
+
+def _next_sales_no(branch_cd: str) -> str:
+    prefix = _s(branch_cd)[:2]
+    row = db.session.execute(text(
+        "SELECT TOP 1 CAST(SALES_NO AS INT)+1 AS nxt FROM CLFSALES WITH(NOLOCK) "
+        "WHERE LEFT(SALES_NO,2)=:p ORDER BY CAST(SALES_NO AS INT) DESC"
+    ), {"p": prefix}).first()
+    return str(row[0]) if row and row[0] else f"{prefix}0001"
+
+def _parse_dmy(value: str):
+    try:
+        return datetime.strptime(_s(value), "%d-%m-%Y").date()
+    except ValueError:
+        return None
+
+def _save_broker_tax(sales_no: str, broker_type: str, emp_id) -> None:
+    row = db.session.execute(text(
+        "SELECT TOP 1 ISNULL(NPWP_Type,'') AS t FROM BeneficiaryTax WITH(NOLOCK) "
+        "WHERE BeneficiaryID=:s AND Category='SALES'"
+    ), {"s": sales_no}).first()
+    if row is None:
+        db.session.execute(text("""
+            INSERT INTO BeneficiaryTax (Category, BeneficiaryID, NPWP_Type, UpdateBy, UpdateDate)
+            VALUES ('SALES', :sno, :bt, :emp_id, SYSDATETIME())
+        """), {"sno": sales_no, "bt": broker_type, "emp_id": emp_id})
+        return
+    if broker_type == "PR" and _s(row[0]) == "00":
+        return
+    db.session.execute(text(
+        "UPDATE BeneficiaryTax SET NPWP_Type=:bt WHERE BeneficiaryID=:sno AND Category='SALES'"
+    ), {"bt": broker_type, "sno": sales_no})
+
+def _sync_tv_copy(sales_no: str, username: str) -> None:
+    db.session.execute(text("""
+        UPDATE tv SET
+            tv.[NAME]          = CASE WHEN ISNULL(s.[NAME], '') <> '' THEN s.[NAME] + ' (tv)' ELSE tv.[NAME] END,
+            tv.ADDRESS         = NULLIF(s.ADDRESS, ''),
+            tv.City            = NULLIF(s.City, ''),
+            tv.PHONE           = NULLIF(s.PHONE, ''),
+            tv.IDCARD          = NULLIF(s.IDCARD, ''),
+            tv.PAID            = ISNULL(s.PAID, tv.PAID),
+            tv.LastUpdate      = SYSDATETIME(),
+            tv.UpdateBy        = :u,
+            tv.BD_Occupation   = ISNULL(s.BD_Occupation, tv.BD_Occupation),
+            tv.ID_ValidDt      = ISNULL(s.ID_ValidDt, tv.ID_ValidDt),
+            tv.Status          = ISNULL(s.Status, tv.Status),
+            tv.Sales_Type      = ISNULL(s.Sales_Type, tv.Sales_Type),
+            tv.ZipCode         = ISNULL(s.ZipCode, tv.ZipCode),
+            tv.Email_Address   = NULLIF(s.Email_Address, ''),
+            tv.BRANCH_CD       = ISNULL(s.BRANCH_CD, tv.BRANCH_CD),
+            tv.Sales_Nickname  = ISNULL(s.Sales_Nickname, tv.Sales_Nickname),
+            tv.FAX             = ISNULL(s.FAX, tv.FAX)
+        FROM CLFSALES tv
+            JOIN CLFSALES s ON s.SALES_NO = :sno
+        WHERE tv.Initial_Sales_No = :sno AND tv.IsSalesTV = 1
+    """), {"sno": sales_no, "u": username})
+
+def _main_payload(b: dict) -> dict:
+    def g(key: str, default: str = "") -> str:
+        return _s(b.get(key)) or default
+
+    return {
+        "sal_type":    g("sal_type"),
+        "broker":      g("broker"),
+        "name":        g("name"),
+        "status":      g("status", "A"),
+        "branch":      g("branch"),
+        "cmo_name":    g("cmo_name"),
+        "address":     g("address"),
+        "city_sales":  g("city_sales"),
+        "post":        g("post"),
+        "phone":       g("phone"),
+        "email_addr":  g("email_addr"),
+        "fax":         g("fax"),
+        "paid":        _flag(b.get("paid"), "1"),
+        "bd_occ":      g("bd_occupation"),
+        "nick_name":   g("nick_name"),
+        "idcard":      g("idcard"),
+        "gender":      g("gender"),
+        "exp_date":    g("exp_date", "0"),
+        "certain_per": g("certain_per"),
+        "create_by":   g("create_by"),
+        "create_date": g("create_date"),
+    }
+
+def _main_errors(f: dict, adding: bool) -> list:
+    errors = []
+    if not f["sal_type"]:
+        errors.append("Please select Sales Type")
+    elif f["sal_type"] == "PT" and not f["broker"]:
+        errors.append("Please select Broker Type")
+    if not f["branch"]:
+        errors.append("Sales/Broker No. is empty, please choose branch")
+    if not f["name"]:
+        errors.append("Name must not empty")
+    personal = f["sal_type"] == "PR" or (f["sal_type"] == "PT" and f["broker"] == "PR")
+    if adding and personal and f["exp_date"] == "1":
+        valid_dt = _parse_dmy(f["certain_per"])
+        if not valid_dt or valid_dt <= date.today():
+            errors.append("ID Valid Date not valid")
+    return errors
 
 def _tv_copy(sales_no):
     row = db.session.execute(text(
@@ -64,7 +232,7 @@ def get_options():
     try:
         branches = db.session.execute(text(
             "SELECT BRANCH_CD, BRANCH_NAME FROM UMFBRANCH WITH(NOLOCK) "
-            "WHERE BRANCH_CD NOT IN ('00','01') ORDER BY BRANCH_NAME"
+            "WHERE BRANCH_CD NOT IN ('000','100') ORDER BY BRANCH_NAME"
         )).mappings().all()
 
         banks = db.session.execute(text(
@@ -134,6 +302,18 @@ def get_cmo_list():
         current_app.logger.exception("CMO list error")
         return jsonify([]), 500
 
+@sales_entry_bp.route("/sales-entry/next-sales-no")
+@login_required
+def get_next_sales_no():
+    branch_cd = request.args.get("branch_cd", "").strip()
+    if not branch_cd:
+        return jsonify({"sales_no": ""})
+    try:
+        return jsonify({"sales_no": _next_sales_no(branch_cd)})
+    except Exception:
+        current_app.logger.exception("Next sales no error")
+        return jsonify({"sales_no": ""}), 500
+
 @sales_entry_bp.route("/sales-entry/<sales_no>")
 @login_required
 def get_edit_data(sales_no):
@@ -152,18 +332,16 @@ def get_edit_data(sales_no):
         if not s:
             return jsonify({"error": "Sales not found"}), 404
 
-        update_by_nm = s["UpdateBy"] or ""
-        if update_by_nm and len(update_by_nm) == 4:
-            update_by_nm = _uname(update_by_nm)
+        update_by_nm = _display_user(s["UpdateBy"])
 
         broker = _broker_type(sales_no)
 
         main = {
             "sales_no":          s["SALES_NO"]          or "",
             "initial_sales_no":  s["Initial_Sales_No"]  or "",
-            "sal_type":          s["Sales_Type"]         or "",
+            "sal_type":          _s(s["Sales_Type"]),
             "broker":            broker,
-            "status":            s["Status"]             or "",
+            "status":            _s(s["Status"]) or "A",
             "branch":            (s["BRANCH_CD"]         or "").strip(),
             "cmo_name":          (s["ID_CMO"]            or "").strip(),
             "name":              s["NAME"]                or "",
@@ -179,9 +357,9 @@ def get_edit_data(sales_no):
             "phone":             s["PHONE"]              or "",
             "email_addr":        s["Email_Address"]      or "",
             "fax":               s["FAX"]                or "",
-            "paid":              s["PAID"]               or "1",
-            "create_by":         s["Created_By"]         or "",
-            "create_date":       _fd(s["CREATE_DATE"]),
+            "paid":              _flag(s["PAID"], "1"),
+            "create_by":         _s(s["Created_By"]) or update_by_nm,
+            "create_date":       _fd(s["CREATE_DATE"]) or _fd(s["LastUpdate"]),
             "update_by":         update_by_nm,
             "lastupdate":        _fd(s["LastUpdate"]),
             "is_sales_tv":       bool(s["IsSalesTV"]),
@@ -207,37 +385,7 @@ def get_edit_data(sales_no):
             "email_addr": p["Email_Address"]    if p else "",
         } if p else None
 
-        ba_rows = db.session.execute(text("""
-            SELECT ba.Acc_NO, ba.Acc_Name, ba.Acc_Bank, ba.Acc_BankBranch,
-                   ba.BeneficiaryType, ba.ResidentStatus, ba.[Default],
-                   b.[DESC] AS bank_name,
-                   mc1.DESC_VALUE AS ben_type_label,
-                   mc2.DESC_VALUE AS res_status_label
-            FROM BeneficiaryAccount ba WITH(NOLOCK)
-                LEFT JOIN UMFBANK b WITH(NOLOCK) ON ba.Acc_Bank=b.BANK_CODE
-                LEFT JOIN MSTCOMBO mc1 WITH(NOLOCK)
-                    ON mc1.VALUE=ba.BeneficiaryType AND mc1.CAT_VALUE='BENEFICIARY_TYPE'
-                LEFT JOIN MSTCOMBO mc2 WITH(NOLOCK)
-                    ON mc2.VALUE=ba.ResidentStatus AND mc2.CAT_VALUE='RESIDENT_STATUS'
-            WHERE ba.BeneficiaryID=:sno AND ba.AccountType='C' AND ba.Category='SALES'
-            ORDER BY ba.[Default] DESC
-        """), {"sno": sales_no}).mappings().all()
-
-        banks = [
-            {
-                "acc_no":           r["Acc_NO"]          or "",
-                "acc_name":         r["Acc_Name"]        or "",
-                "bank":             r["Acc_Bank"]        or "",
-                "bank_name":        r["bank_name"]       or "",
-                "bank_branch":      r["Acc_BankBranch"]  or "",
-                "beneficiary_type": r["BeneficiaryType"] or "",
-                "ben_type_label":   r["ben_type_label"]  or "",
-                "resident_status":  r["ResidentStatus"]  or "",
-                "res_status_label": r["res_status_label"] or "",
-                "is_default":       bool(r["Default"]),
-            }
-            for r in ba_rows
-        ]
+        banks = _load_banks(sales_no)
 
         t = db.session.execute(text("""
             SELECT NPWP_Type, NPWP_No, NPWP_Detail, NPWP_Name, NPWP_Address,
@@ -249,12 +397,9 @@ def get_edit_data(sales_no):
 
         tax = None
         if t:
-            npwp_type = (t["NPWP_Type"] or "").strip()
-            if npwp_type == "00":
-                npwp_type = "00"
-            t_updateby = (t["UpdateBy"] or "").strip()
-            if t_updateby and len(t_updateby) == 4:
-                t_updateby = _uname(t_updateby)
+            npwp_type = _s(t["NPWP_Type"])
+            is_saved = _s(t["TaxType"]) != ""
+            pph, rate = (_s(t["TaxType"]), _s(t["TaxRate"])) if is_saved else _tax_defaults(npwp_type)
             tax = {
                 "npwp_type":    npwp_type,
                 "npwp_no":      t["NPWP_No"]      or "",
@@ -264,16 +409,16 @@ def get_edit_data(sales_no):
                 "city":         t["NPWP_City"]    or "",
                 "province":     t["NPWP_Prov"]    or "",
                 "npwp_start":   str(t["NPWP_Start"] or ""),
-                "pph":          str(t["TaxType"]  or ""),
-                "rate":         str(t["TaxRate"]  or ""),
-                "dpp":          str(t["DPP"]       or ""),
-                "ppnsts":       str(t["PPN"]       or ""),
+                "pph":          pph,
+                "rate":         rate,
+                "dpp":          _s(t["DPP"]) or "100",
+                "ppnsts":       _flag(t["PPN"]),
                 "ppnstartdate": _fd(t["DateStart"]),
                 "taxfree":      _fd(t["TFFrom"]),
                 "taxfree2":     _fd(t["TFTo"]),
-                "update_by":    t_updateby,
+                "update_by":    _display_user(t["UpdateBy"]),
                 "lastupdate":   _fd(t["UpdateDate"]),
-                "is_saved":     True,
+                "is_saved":     is_saved,
             }
 
         return jsonify({
@@ -292,127 +437,66 @@ def get_edit_data(sales_no):
 @sales_entry_bp.route("/sales-entry", methods=["POST"])
 @login_required
 def create_sales_entry():
-    
     emp_id   = session.get("emp_id")
     username = session.get("username", "")
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
     try:
-        b = request.get_json(force=True) or {}
+        f = _main_payload(request.get_json(force=True) or {})
+        errors = _main_errors(f, adding=True)
+        if errors:
+            return jsonify({"success": False, "message": "\n".join(errors), "errors": errors}), 400
 
-        sal_type     = (b.get("sal_type")     or "").strip()
-        broker_type  = (b.get("broker")       or "").strip()
-        name         = (b.get("name")         or "").strip()
-        status       = (b.get("status")       or "A").strip()
-        branch_cd    = (b.get("branch")       or "").strip()
-        cmo_name     = (b.get("cmo_name")     or "").strip()
-        address      = (b.get("address")      or "").strip()
-        city_sales   = (b.get("city_sales")   or "").strip()
-        post         = (b.get("post")         or "").strip()
-        phone        = (b.get("phone")        or "").strip()
-        email_addr   = (b.get("email_addr")   or "").strip()
-        fax          = (b.get("fax")          or "").strip()
-        paid         = (b.get("paid")         or "1").strip()
-        bd_occ       = (b.get("bd_occupation") or "").strip()
-        nick_name    = (b.get("nick_name")    or "").strip()
-        idcard       = (b.get("idcard")       or "").strip()
-        gender       = (b.get("gender")       or "").strip()
-        exp_date     = (b.get("exp_date")     or "0").strip()
-        certain_per  = (b.get("certain_per")  or "").strip()
-
-        if not name or not branch_cd or not sal_type:
-            return jsonify({"success": False, "message": "Name, Branch, and Sales Type are required"}), 400
-
-        if sal_type == "PR":
+        if f["sal_type"] == "PR":
             dup = db.session.execute(text(
                 "SELECT TOP 1 1 FROM CLFSALES WITH(NOLOCK) WHERE IDCARD=:idc AND [NAME]=:nm"
-            ), {"idc": idcard, "nm": name}).first()
+            ), {"idc": f["idcard"], "nm": f["name"]}).first()
             if dup:
                 return jsonify({"success": False, "message": "Sales already exists."}), 400
 
-        id_valid_dt = None
-        if exp_date == "1" and certain_per and sal_type == "PR":
-            try:
-                id_valid_dt = datetime.strptime(certain_per, "%d-%m-%Y").date()
-                from datetime import date
-                if id_valid_dt <= date.today():
-                    return jsonify({"success": False, "message": "ID Valid Date must be in the future"}), 400
-            except ValueError:
-                return jsonify({"success": False, "message": "Invalid date format for ID Valid Date"}), 400
+        company = f["sal_type"] == "PT" and f["broker"] == "PT"
+        id_valid_dt = _parse_dmy(f["certain_per"]) if not company and f["exp_date"] == "1" else None
+        sales_no = _next_sales_no(f["branch"])
 
-        prefix = branch_cd[:2]
-        row = db.session.execute(text(
-            "SELECT TOP 1 CAST(SALES_NO AS INT)+1 AS nxt FROM CLFSALES WITH(NOLOCK) "
-            "WHERE LEFT(SALES_NO,2)=:p ORDER BY CAST(SALES_NO AS INT) DESC"
-        ), {"p": prefix}).first()
-        if row and row[0]:
-            sales_no = str(row[0])
-        else:
-            sales_no = f"{prefix}0001"
-
-        npwp_detail = "1" if gender == "M" else ""
-
-        if sal_type == "PT" and broker_type:
+        if f["sal_type"] == "PT":
             db.session.execute(text("""
-                INSERT INTO BeneficiaryTax
-                    (Category, BeneficiaryID, TFFrom, TFTo, PPN, DateStart,
-                     TaxType, TaxRate, DPP, NPWP_No, NPWP_Name, NPWP_Address,
-                     NPWP_City, NPWP_Prov, NPWP_Type, NPWP_Start, UpdateBy, UpdateDate)
-                VALUES ('SALES',:sno,NULL,NULL,NULL,NULL,NULL,:paid,NULL,NULL,
-                        NULL,NULL,NULL,NULL,:bt,NULL,:emp_id,SYSDATETIME())
-            """), {"sno": sales_no, "paid": paid, "bt": broker_type, "emp_id": emp_id})
+                INSERT INTO BeneficiaryTax (Category, BeneficiaryID, NPWP_Type, UpdateBy, UpdateDate)
+                VALUES ('SALES', :sno, :bt, :emp_id, SYSDATETIME())
+            """), {"sno": sales_no, "bt": f["broker"], "emp_id": emp_id})
+
+        if company:
+            db.session.execute(text("""
+                INSERT INTO CLFSALES
+                    (SALES_NO, [NAME], ADDRESS, City, PHONE, PAID, Status, Sales_Type,
+                     Created_By, ID_CMO, BRANCH_CD, ZipCode, Sales_Nickname, FAX, CREATE_DATE)
+                VALUES
+                    (:sno, :nm, :addr, :city, :ph, :paid, :status, :st,
+                     :cb, :cmo, :br, :post, :nick, :fax, SYSDATETIME())
+            """), {
+                "sno": sales_no, "nm": f["name"], "addr": f["address"], "city": f["city_sales"],
+                "ph": f["phone"], "paid": f["paid"], "status": f["status"], "st": f["sal_type"],
+                "cb": username, "cmo": f["cmo_name"], "br": f["branch"], "post": f["post"],
+                "nick": f["nick_name"], "fax": f["fax"],
+            })
         else:
             db.session.execute(text("""
-                INSERT INTO BeneficiaryTax
-                    (Category, BeneficiaryID, TFFrom, TFTo, PPN, DateStart,
-                     TaxType, TaxRate, DPP, NPWP_No, NPWP_Name, NPWP_Address,
-                     NPWP_City, NPWP_Prov, NPWP_Type, NPWP_Start, UpdateBy, UpdateDate,
-                     NPWP_Detail)
-                VALUES ('SALES',:sno,NULL,NULL,NULL,NULL,NULL,:paid,NULL,NULL,
-                        NULL,NULL,NULL,NULL,'',:NULL_val,:emp_id,SYSDATETIME(),:nd)
-            """), {"sno": sales_no, "paid": paid, "NULL_val": None,
-                   "emp_id": emp_id, "nd": npwp_detail or None})
-
-        include_idcard = not (sal_type == "PT" and broker_type == "PT")
-
-        db.session.execute(text("""
-            INSERT INTO CLFSALES
-                (SALES_NO, [NAME], ADDRESS, City, PHONE,
-                 IDCARD, PAID, LastUpdate, UpdateBy,
-                 BD_Occupation, ID_ValidDt, Status,
-                 Sales_Type, Created_By, ID_CMO, BRANCH_CD, ZipCode, Sales_Nickname,
-                 FAX, CREATE_DATE, Email_Address, Gender)
-            VALUES
-                (:sno, :nm, :addr, :city, :ph,
-                 :idcard, :paid, NULL, NULL,
-                 :bd_occ, :id_vdt, :status,
-                 :st, :cb, :cmo, :br, :post, :nick,
-                 :fax, SYSDATETIME(), :email, :gender)
-        """), {
-            "sno":    sales_no,
-            "nm":     name,
-            "addr":   address,
-            "city":   city_sales,
-            "ph":     phone,
-            "idcard": idcard if include_idcard else None,
-            "paid":   paid,
-            "bd_occ": bd_occ if include_idcard else None,
-            "id_vdt": id_valid_dt,
-            "status": status,
-            "st":     sal_type,
-            "cb":     username,
-            "cmo":    cmo_name,
-            "br":     branch_cd,
-            "post":   post,
-            "nick":   nick_name if not include_idcard else None,
-            "fax":    fax if not include_idcard else None,
-            "email":  email_addr if include_idcard else None,
-            "gender": gender,
-        })
+                INSERT INTO CLFSALES
+                    (SALES_NO, [NAME], ADDRESS, City, PHONE, IDCARD, PAID, BD_Occupation, ID_ValidDt, Status,
+                     Sales_Type, Created_By, ID_CMO, BRANCH_CD, ZipCode, CREATE_DATE, Email_Address, Gender)
+                VALUES
+                    (:sno, :nm, :addr, :city, :ph, :idcard, :paid, :bd_occ, :id_vdt, :status,
+                     :st, :cb, :cmo, :br, :post, SYSDATETIME(), :email, :gender)
+            """), {
+                "sno": sales_no, "nm": f["name"], "addr": f["address"], "city": f["city_sales"],
+                "ph": f["phone"], "idcard": f["idcard"], "paid": f["paid"], "bd_occ": f["bd_occ"],
+                "id_vdt": id_valid_dt, "status": f["status"], "st": f["sal_type"], "cb": username,
+                "cmo": f["cmo_name"], "br": f["branch"], "post": f["post"],
+                "email": f["email_addr"], "gender": f["gender"],
+            })
 
         db.session.commit()
-        return jsonify({"success": True, "sales_no": sales_no, "broker": broker_type})
+        return jsonify({"success": True, "sales_no": sales_no, "broker": f["broker"]})
 
     except Exception:
         db.session.rollback()
@@ -422,54 +506,40 @@ def create_sales_entry():
 @sales_entry_bp.route("/sales-entry/<sales_no>", methods=["PUT"])
 @login_required
 def update_main(sales_no):
-   
     emp_id   = session.get("emp_id")
     username = session.get("username", "")
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
     try:
-        b = request.get_json(force=True) or {}
+        f = _main_payload(request.get_json(force=True) or {})
+        errors = _main_errors(f, adding=False)
+        if errors:
+            return jsonify({"success": False, "message": "\n".join(errors), "errors": errors}), 400
 
-        sal_type    = (b.get("sal_type")     or "").strip()
-        broker_type = (b.get("broker")       or "").strip()
-        name        = (b.get("name")         or "").strip()
-        status      = (b.get("status")       or "A").strip()
-        branch_cd   = (b.get("branch")       or "").strip()
-        cmo_name    = (b.get("cmo_name")     or "").strip()
-        address     = (b.get("address")      or "").strip()
-        city_sales  = (b.get("city_sales")   or "").strip()
-        post        = (b.get("post")         or "").strip()
-        phone       = (b.get("phone")        or "").strip()
-        email_addr  = (b.get("email_addr")   or "").strip()
-        fax         = (b.get("fax")          or "").strip()
-        paid        = (b.get("paid")         or "1").strip()
-        bd_occ      = (b.get("bd_occupation") or "").strip()
-        nick_name   = (b.get("nick_name")    or "").strip()
-        idcard      = (b.get("idcard")       or "").strip()
-        gender      = (b.get("gender")       or "").strip()
-        exp_date    = (b.get("exp_date")     or "0").strip()
-        certain_per = (b.get("certain_per")  or "").strip()
-        create_by   = (b.get("create_by")    or username).strip()
-        create_date = (b.get("create_date")  or "").strip()
+        company = f["sal_type"] == "PT" and f["broker"] == "PT"
+        id_valid_dt = _parse_dmy(f["certain_per"]) if not company and f["exp_date"] == "1" else None
+        create_by = f["create_by"] or username
+        create_date = _parse_dmy(f["create_date"]) or date.today()
 
-        id_valid_dt = None
-        if exp_date == "1" and certain_per:
-            try:
-                id_valid_dt = datetime.strptime(certain_per, "%d-%m-%Y").date()
-            except ValueError:
-                pass
+        common = {
+            "nm": f["name"], "addr": f["address"], "city": f["city_sales"], "ph": f["phone"],
+            "paid": f["paid"], "uby": username, "status": f["status"], "st": f["sal_type"],
+            "cb": create_by, "cmo": f["cmo_name"], "br": f["branch"], "post": f["post"],
+            "cd": create_date, "sno": sales_no,
+        }
 
-        create_date_py = None
-        if create_date:
-            try:
-                create_date_py = datetime.strptime(create_date, "%d-%m-%Y").date()
-            except ValueError:
-                pass
-
-        include_idcard = not (sal_type == "PT" and broker_type == "PT")
-
-        if include_idcard:
+        if company:
+            db.session.execute(text("""
+                UPDATE CLFSALES SET
+                    [NAME]=:nm, ADDRESS=:addr, City=:city, PHONE=:ph,
+                    PAID=:paid, LastUpdate=SYSDATETIME(), UpdateBy=:uby,
+                    Status=:status, Sales_Type=:st, Created_By=:cb,
+                    ID_CMO=:cmo, BRANCH_CD=:br, ZipCode=:post,
+                    Sales_Nickname=:nick, FAX=:fax, CREATE_DATE=:cd
+                WHERE SALES_NO=:sno
+            """), {**common, "nick": f["nick_name"], "fax": f["fax"]})
+        else:
             db.session.execute(text("""
                 UPDATE CLFSALES SET
                     [NAME]=:nm, ADDRESS=:addr, City=:city, PHONE=:ph,
@@ -480,52 +550,20 @@ def update_main(sales_no):
                     Email_Address=:email, Gender=:gender
                 WHERE SALES_NO=:sno
             """), {
-                "nm": name, "addr": address, "city": city_sales, "ph": phone,
-                "idcard": idcard, "paid": paid, "uby": username,
-                "bd_occ": bd_occ, "id_vdt": id_valid_dt, "status": status,
-                "st": sal_type, "cb": create_by, "cmo": cmo_name,
-                "br": branch_cd, "post": post, "cd": create_date_py,
-                "email": email_addr, "gender": gender, "sno": sales_no,
-            })
-        else:
-            db.session.execute(text("""
-                UPDATE CLFSALES SET
-                    [NAME]=:nm, ADDRESS=:addr, City=:city, PHONE=:ph,
-                    PAID=:paid, LastUpdate=SYSDATETIME(), UpdateBy=:uby,
-                    Status=:status, Sales_Type=:st, Created_By=:cb,
-                    ID_CMO=:cmo, BRANCH_CD=:br, ZipCode=:post, CREATE_DATE=:cd,
-                    Sales_Nickname=:nick, FAX=:fax, Gender=:gender
-                WHERE SALES_NO=:sno
-            """), {
-                "nm": name, "addr": address, "city": city_sales, "ph": phone,
-                "paid": paid, "uby": username, "status": status,
-                "st": sal_type, "cb": create_by, "cmo": cmo_name,
-                "br": branch_cd, "post": post, "cd": create_date_py,
-                "nick": nick_name, "fax": fax, "gender": gender, "sno": sales_no,
+                **common, "idcard": f["idcard"], "bd_occ": f["bd_occ"], "id_vdt": id_valid_dt,
+                "email": f["email_addr"], "gender": f["gender"],
             })
 
-        if gender == "M":
+        if f["gender"] == "M" and not company:
             db.session.execute(text("""
                 UPDATE BeneficiaryTax SET NPWP_Detail='1'
                 WHERE BeneficiaryID=:sno AND Category='SALES'
             """), {"sno": sales_no})
 
-        if sal_type == "PT" and broker_type:
-            existing = db.session.execute(text(
-                "SELECT TOP 1 1 FROM BeneficiaryTax WITH(NOLOCK) "
-                "WHERE BeneficiaryID=:s AND Category='SALES'"
-            ), {"s": sales_no}).first()
-            if existing:
-                db.session.execute(text("""
-                    UPDATE BeneficiaryTax SET NPWP_Type=:bt
-                    WHERE BeneficiaryID=:sno AND Category='SALES'
-                """), {"bt": broker_type, "sno": sales_no})
-            else:
-                db.session.execute(text("""
-                    INSERT INTO BeneficiaryTax
-                        (Category,BeneficiaryID,NPWP_Type,UpdateBy,UpdateDate)
-                    VALUES ('SALES',:sno,:bt,:emp_id,SYSDATETIME())
-                """), {"sno": sales_no, "bt": broker_type, "emp_id": emp_id})
+        if f["sal_type"] == "PT" and f["broker"]:
+            _save_broker_tax(sales_no, f["broker"], emp_id)
+
+        _sync_tv_copy(sales_no, username)
 
         db.session.commit()
         return jsonify({"success": True})
@@ -612,34 +650,7 @@ def save_pic(sales_no):
 @login_required
 def get_bank_accounts(sales_no):
     try:
-        rows = db.session.execute(text("""
-            SELECT ba.Acc_NO, ba.Acc_Name, ba.Acc_Bank, ba.Acc_BankBranch,
-                   ba.BeneficiaryType, ba.ResidentStatus, ba.[Default],
-                   b.[DESC] AS bank_name,
-                   mc1.DESC_VALUE AS ben_type_label,
-                   mc2.DESC_VALUE AS res_status_label
-            FROM BeneficiaryAccount ba WITH(NOLOCK)
-                LEFT JOIN UMFBANK b WITH(NOLOCK) ON ba.Acc_Bank=b.BANK_CODE AND b.STATUS='1'
-                LEFT JOIN MSTCOMBO mc1 WITH(NOLOCK)
-                    ON mc1.VALUE=ba.BeneficiaryType AND mc1.CAT_VALUE='BENEFICIARY_TYPE'
-                LEFT JOIN MSTCOMBO mc2 WITH(NOLOCK)
-                    ON mc2.VALUE=ba.ResidentStatus AND mc2.CAT_VALUE='RESIDENT_STATUS'
-            WHERE ba.BeneficiaryID=:sno AND ba.AccountType='C' AND ba.Category='SALES'
-            ORDER BY ba.[Default] DESC
-        """), {"sno": sales_no}).mappings().all()
-
-        return jsonify([{
-            "acc_no":           r["Acc_NO"]          or "",
-            "acc_name":         r["Acc_Name"]        or "",
-            "bank":             r["Acc_Bank"]        or "",
-            "bank_name":        r["bank_name"]       or "",
-            "bank_branch":      r["Acc_BankBranch"]  or "",
-            "beneficiary_type": r["BeneficiaryType"] or "",
-            "ben_type_label":   r["ben_type_label"]  or "",
-            "resident_status":  r["ResidentStatus"]  or "",
-            "res_status_label": r["res_status_label"] or "",
-            "is_default":       bool(r["Default"]),
-        } for r in rows])
+        return jsonify(_load_banks(sales_no))
 
     except Exception:
         current_app.logger.exception("Bank accounts list error")
@@ -665,11 +676,19 @@ def add_bank_account(sales_no):
         if not acc_no:
             return jsonify({"success": False, "message": "Account number is required"}), 400
 
+        dup = db.session.execute(text(
+            "SELECT TOP 1 1 FROM BeneficiaryAccount WITH(NOLOCK) "
+            "WHERE BeneficiaryID=:sno AND Acc_NO=:acc AND Category='SALES' AND AccountType='C'"
+        ), {"sno": sales_no, "acc": acc_no}).first()
+        if dup:
+            return jsonify({"success": False, "message": f"Account No. {acc_no} already exists"}), 400
+
+        tv = _tv_copy(sales_no)
+
         if is_def:
-            db.session.execute(text("""
-                UPDATE BeneficiaryAccount SET [Default]=0
-                WHERE BeneficiaryID=:sno AND Category='SALES' AND AccountType='C'
-            """), {"sno": sales_no})
+            _unset_default(sales_no)
+            if tv:
+                _unset_default(tv)
 
         db.session.execute(text("""
             INSERT INTO BeneficiaryAccount
@@ -682,7 +701,6 @@ def add_bank_account(sales_no):
             "bkbr": bank_br, "bt": ben_type, "rs": res_sts, "def": is_def, "u": user,
         })
 
-        tv = _tv_copy(sales_no)
         if tv:
             db.session.execute(text("""
                 INSERT INTO BeneficiaryAccount
@@ -723,34 +741,34 @@ def update_bank_account(sales_no, acc_no):
             return jsonify({"success": False,
                             "message": "Account No. cannot be changed. Delete and re-add."}), 400
 
+        tv = _tv_copy(sales_no)
+
         if is_def:
-            db.session.execute(text("""
-                UPDATE BeneficiaryAccount SET [Default]=0
-                WHERE BeneficiaryID=:sno AND Category='SALES' AND AccountType='C'
-            """), {"sno": sales_no})
+            _unset_default(sales_no, acc_no)
+            if tv:
+                _unset_default(tv, acc_no)
 
         db.session.execute(text("""
             UPDATE BeneficiaryAccount SET
                 Acc_Name=:nm, Acc_Bank=:bk, Acc_BankBranch=:bkbr,
                 BeneficiaryType=:bt, ResidentStatus=:rs,
                 [Default]=:def, UpdateBy=:u, UpdateDate=SYSDATETIME()
-            WHERE BeneficiaryID=:sno AND Acc_NO=:acc AND Category='SALES'
+            WHERE BeneficiaryID=:sno AND Acc_NO=:acc AND Category='SALES' AND AccountType='C'
         """), {
             "nm": acc_name, "bk": bank, "bkbr": bank_br, "bt": ben_type,
             "rs": res_sts, "def": is_def, "u": user, "sno": sales_no, "acc": acc_no,
         })
 
-        tv = _tv_copy(sales_no)
         if tv:
             db.session.execute(text("""
                 UPDATE BeneficiaryAccount SET
                     Acc_Name=:nm, Acc_Bank=:bk, Acc_BankBranch=:bkbr,
                     BeneficiaryType=:bt, ResidentStatus=:rs,
-                    UpdateBy=:u, UpdateDate=SYSDATETIME()
-                WHERE BeneficiaryID=:tv AND Acc_NO=:acc AND Category='SALES'
+                    [Default]=:def, UpdateBy=:u, UpdateDate=SYSDATETIME()
+                WHERE BeneficiaryID=:tv AND Acc_NO=:acc AND Category='SALES' AND AccountType='C'
             """), {
                 "nm": acc_name, "bk": bank, "bkbr": bank_br, "bt": ben_type,
-                "rs": res_sts, "u": user, "tv": tv, "acc": acc_no,
+                "rs": res_sts, "def": is_def, "u": user, "tv": tv, "acc": acc_no,
             })
 
         db.session.commit()
@@ -768,15 +786,15 @@ def delete_bank_account(sales_no, acc_no):
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
     try:
-        db.session.execute(text(
-            "DELETE FROM BeneficiaryAccount WHERE BeneficiaryID=:sno AND Acc_NO=:acc"
-        ), {"sno": sales_no, "acc": acc_no})
+        delete_sql = text(
+            "DELETE FROM BeneficiaryAccount "
+            "WHERE BeneficiaryID=:bid AND Acc_NO=:acc AND Category='SALES' AND AccountType='C'"
+        )
+        db.session.execute(delete_sql, {"bid": sales_no, "acc": acc_no})
 
         tv = _tv_copy(sales_no)
         if tv:
-            db.session.execute(text(
-                "DELETE FROM BeneficiaryAccount WHERE BeneficiaryID=:tv AND Acc_NO=:acc"
-            ), {"tv": tv, "acc": acc_no})
+            db.session.execute(delete_sql, {"bid": tv, "acc": acc_no})
 
         db.session.commit()
         return jsonify({"success": True})
@@ -811,6 +829,9 @@ def save_tax(sales_no):
         taxfree2    = (b.get("taxfree2")     or "").strip()
         sal_type    = (b.get("sal_type")     or "").strip()
         gender      = (b.get("gender")       or "").strip()
+
+        if not npwp_type:
+            return jsonify({"success": False, "message": "NPWP Type is required"}), 400
 
         if npwp_type != "00" and sal_type == "PR" and npwp_start:
             from datetime import date
@@ -885,7 +906,13 @@ def save_tax(sales_no):
             """), params)
 
         db.session.commit()
-        return jsonify({"success": True})
+        return jsonify({
+            "success": True,
+            "pph": pph,
+            "rate": rate,
+            "update_by": _display_user(emp_id),
+            "lastupdate": datetime.now().strftime("%d-%m-%Y"),
+        })
 
     except Exception:
         db.session.rollback()

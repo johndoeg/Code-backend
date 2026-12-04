@@ -23,51 +23,26 @@ ALLOWED_EXTENSIONS = {"pdf", "jpg", "jpeg", "png", "doc", "docx"}
 DEALER_MAX_FILE_MB = 2
 
 DEALER_DOC_TYPES: dict = {
-    "dealer-ktp":   "KTP Contact Person",
-    "dealer-siup":  "SIUP / NIB",
-    "dealer-npwp":  "NPWP",
-    "dealer-akta":  "Akta Pendirian",
-    "dealer-bpkb":  "Contoh BPKB",
-    "dealer-bank":  "Buku Tabungan / Rekening Koran",
-    "dealer-other": "Lainnya",
+    "KID":             "Kartu Identitas Dealer",
+    "KTP":             "KTP Contact Person",
+    "InternalMemo":    "Internal Memo Permohonan Deviasi Kekurangan Dokumen Dealer",
+    "SuratKuasa":      "Surat Kuasa dari Pemilik/ Direksi kepada Pejabat di Kartu ID Dealer",
+    "SIUP":            "Surat Izin Usaha (SIUP) / Izin Usaha dari OSS",
+    "TDP":             "Tanda Daftar Perusahaan (TDP) / Nomor Induk Berusaha ( NIB ) dari OSS",
+    "NPWP":            "NPWP",
+    "BukuTabungan":    "Buku Tabungan / Rekening Koran",
+    "SK":              "SK. Domisili",
+    "Akta1":           "Akta Halaman 1",
+    "Akta20":          "Akta Pasal 20",
+    "SuratPengukuhan": "Surat Pengukuhan Pengusaha Kena Pajak",
+    "SuratPernyataan": "Surat Pernyataan Commission to Dealer termasuk PPN",
+    "UploadLainnya":   "Lainnya",
 }
+OTHER_DOC_TYPE = "UploadLainnya"
+_DOC_TYPE_LOOKUP = {k.lower(): k for k in DEALER_DOC_TYPES}
 
-LEGACY_TO_NEW_DOC_TYPE = {
-    "KTP":              "dealer-ktp",
-    "SIUP":             "dealer-siup",
-    "TDP":              "dealer-siup",
-    "NPWP":             "dealer-npwp",
-    "Akta1":            "dealer-akta",
-    "Akta20":           "dealer-akta",
-    "BukuTabungan":     "dealer-bank",
-    "BPKB":             "dealer-bpkb",
-    "KID":              "dealer-other",
-    "SK":               "dealer-other",
-    "SuratKuasa":       "dealer-other",
-    "SuratPengukuhan":  "dealer-other",
-    "SuratPernyataan":  "dealer-other",
-    "InternalMemo":     "dealer-other",
-    "UploadLainnya":    "dealer-other",
-}
-
-NEW_TO_LEGACY_DOC_TYPE = {
-    "dealer-ktp":   "KTP",
-    "dealer-siup":  "SIUP",
-    "dealer-npwp":  "NPWP",
-    "dealer-akta":  "Akta1",
-    "dealer-bpkb":  "BPKB",
-    "dealer-bank":  "BukuTabungan",
-    "dealer-other": "UploadLainnya",
-}
-
-def _to_canonical_doc_type(raw: str) -> str:
-    t = (raw or "").strip()
-    if t in DEALER_DOC_TYPES:
-        return t
-    return LEGACY_TO_NEW_DOC_TYPE.get(t, "dealer-other")
-
-def _to_legacy_doc_type(canonical: str) -> str:
-    return NEW_TO_LEGACY_DOC_TYPE.get(canonical, "UploadLainnya")
+def _doc_type_key(raw: str) -> str:
+    return _DOC_TYPE_LOOKUP.get((raw or "").strip().lower(), "")
 
 dealer_bp = Blueprint("dealer", __name__, url_prefix="/MasterData")
 
@@ -93,6 +68,27 @@ def _num(value, default: str = "") -> str:
         return f"{value:g}"
     except (TypeError, ValueError):
         return str(value)
+
+def _main_errors(d: dict) -> list:
+    errs = []
+    if not (d.get("supp_type") or "").strip():
+        errs.append("Dealer Type must not empty")
+    if not (d.get("name") or "").strip():
+        errs.append("Name must not empty")
+    if not (d.get("nickname") or "").strip():
+        errs.append("Nick Name must not empty")
+    return errs
+
+def _bank_errors(d: dict) -> list:
+    checks = [
+        ("acc_type", "Account Type must not empty"),
+        ("acc_name", "Name must not empty"),
+        ("bank", "Bank must not empty"),
+        ("bank_brch", "Bank Branch Name must not empty"),
+        ("beneficiary_type", "Beneficiary Type Name must not empty"),
+        ("resident_status", "Resident Status Name must not empty"),
+    ]
+    return [m for f, m in checks if not str(d.get(f) or "").strip()]
 
 def _parse_date(s: str):
     if not s:
@@ -154,7 +150,7 @@ def _require_dealer_write(action: str):
     if akses != "9":
         return jsonify({
             "success": False,
-            "message": f"You do not have permission to {action} files.",
+            "message": f"You do not have permission to {action}.",
         }), 403
     return None
 
@@ -165,7 +161,7 @@ def get_dealer():
     limit      = request.args.get("limit",      25, type=int)
     search_val = request.args.get("search_val", "").strip()
     search_by  = request.args.get("search_by",  "").strip()
-    akses      = session.get("akses", "9")
+    akses      = _dealer_akses() or session.get("akses", "")
 
     try:
         params: dict = {}
@@ -219,6 +215,19 @@ def get_dealer():
         current_app.logger.exception("Dealer list error")
         return jsonify({"data": [], "total": 0}), 500
 
+@dealer_bp.route("/dealer/next-id")
+@login_required
+def get_next_dealer_id():
+    try:
+        supp = db.session.execute(text(
+            "SELECT RIGHT(CONCAT('0000000', CAST(ISNULL(MAX(TRY_CAST(SUPP AS BIGINT)), 0)+1 AS VARCHAR)), 7) "
+            "FROM CLFSUPP WITH(NOLOCK)"
+        )).scalar() or "0000001"
+        return jsonify({"supp": supp, "username": _uname(session.get("emp_id", ""))})
+    except Exception:
+        current_app.logger.exception("Dealer next id error")
+        return jsonify({"supp": "", "username": ""}), 500
+
 @dealer_bp.route("/dealer/options")
 @login_required
 def get_dealer_options():
@@ -249,6 +258,10 @@ def get_dealer_options():
             ),
             "npwp_details": o(
                 q("SELECT VALUE, DESC_VALUE FROM MSTCOMBO WITH(NOLOCK) WHERE CAT_VALUE='NPWP_DETAIL' ORDER BY DESC_VALUE"),
+                "VALUE", "DESC_VALUE",
+            ),
+            "npwp_types": o(
+                q("SELECT VALUE, DESC_VALUE FROM MSTCOMBO WITH(NOLOCK) WHERE CAT_VALUE='TIPE_CUST' AND VALUE IN ('PT','PR')"),
                 "VALUE", "DESC_VALUE",
             ),
             "provinces": [
@@ -361,14 +374,19 @@ def create_dealer():
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("save dealer")
+    if denied:
+        return denied
+
     d = request.get_json(force=True) or {}
-    if not d.get("supp_type") or not d.get("name") or not d.get("nickname"):
-        return jsonify({"success": False, "message": "Dealer Type, Name, and Nick Name are required."}), 400
+    errs = _main_errors(d)
+    if errs:
+        return jsonify({"success": False, "message": "\n".join(errs)}), 400
 
     try:
         row = db.session.execute(text(
-            "SELECT RIGHT(CONCAT('0000000', CAST(MAX(CAST(SUPP AS BIGINT))+1 AS VARCHAR)), 7) AS supp "
-            "FROM CLFSUPP WITH(NOLOCK)"
+            "SELECT RIGHT(CONCAT('0000000', CAST(ISNULL(MAX(TRY_CAST(SUPP AS BIGINT)), 0)+1 AS VARCHAR)), 7) AS supp "
+            "FROM CLFSUPP WITH(UPDLOCK, HOLDLOCK)"
         )).first()
         supp        = row[0] if row and row[0] else "0000001"
         username    = _uname(emp_id)
@@ -429,9 +447,14 @@ def update_dealer(supp):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("save dealer")
+    if denied:
+        return denied
+
     d = request.get_json(force=True) or {}
-    if not d.get("supp_type") or not d.get("name") or not d.get("nickname"):
-        return jsonify({"success": False, "message": "Dealer Type, Name, and Nick Name are required."}), 400
+    errs = _main_errors(d)
+    if errs:
+        return jsonify({"success": False, "message": "\n".join(errs)}), 400
 
     try:
         username    = _uname(emp_id)
@@ -495,6 +518,10 @@ def delete_dealer(supp):
     emp_id = session.get("emp_id")
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
+
+    denied = _require_dealer_write("delete dealer")
+    if denied:
+        return denied
 
     reason = (request.get_json(force=True) or {}).get("reason", "").strip()
     if not reason:
@@ -575,7 +602,14 @@ def save_dealer_tax(supp):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("save tax")
+    if denied:
+        return denied
+
     d     = request.get_json(force=True) or {}
+    npwp_no = re.sub(r"\D", "", str(d.get("npwp_no") or ""))
+    if not npwp_no:
+        d.update({"npwp_nm": "", "npwp_addr": "", "city": "", "province": ""})
     ppnsd = _parse_date(d.get("ppnstartdate", ""))
     tf1   = _parse_date(d.get("taxfree",      ""))
     tf2   = _parse_date(d.get("taxfree2",     ""))
@@ -592,7 +626,7 @@ def save_dealer_tax(supp):
         "pph":   pph,
         "rate":  rate,
         "dpp":   d.get("dpp",          "100"),
-        "nn":    d.get("npwp_no",      ""),
+        "nn":    npwp_no,
         "nnm":   d.get("npwp_nm",      ""),
         "na":    d.get("npwp_addr",    ""),
         "nc":    d.get("city",         ""),
@@ -658,8 +692,9 @@ def _bank_rows(supp: str, acc_type: str) -> list:
             LEFT JOIN MSTCOMBO c WITH(NOLOCK) ON c.CAT_VALUE='BENEFICIARY_TYPE' AND c.VALUE = a.BeneficiaryType
             LEFT JOIN MSTCOMBO d WITH(NOLOCK) ON d.CAT_VALUE='RESIDENT_STATUS'  AND d.VALUE = a.ResidentStatus
         WHERE a.BeneficiaryID=:s AND a.Category='Dealer' AND a.AccountType=:at
-        ORDER BY a.[Default] DESC, a.UpdateDate DESC
-    """), {"s": supp, "at": acc_type}).mappings().all()
+        ORDER BY {order}
+    """.format(order="a.[Default] DESC, a.UpdateDate DESC" if acc_type == "D" else "a.UpdateDate DESC")),
+        {"s": supp, "at": acc_type}).mappings().all()
 
     return [{
         "acc_no":                 r["Acc_NO"]          or "",
@@ -701,16 +736,27 @@ def add_bank_account(supp):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("save bank account")
+    if denied:
+        return denied
+
     d  = request.get_json(force=True) or {}
     at = d.get("acc_type", "")
     df = _bit(d.get("is_default"))
 
-    for f in ["acc_type", "acc_name", "bank", "bank_brch",
-              "beneficiary_type", "resident_status"]:
-        if not d.get(f):
-            return jsonify({"success": False,
-                            "message": f"{f.replace('_',' ').title()} is required."}), 400
+    errs = _bank_errors(d)
+    if at not in ("D", "C") and not errs:
+        errs.append("Account Type must not empty")
+    if errs:
+        return jsonify({"success": False, "message": "\n".join(errs)}), 400
     try:
+        acc_no = (d.get("acc_no") or "").strip()
+        if acc_no and db.session.execute(text("""
+            SELECT TOP 1 1 FROM BeneficiaryAccount WITH(NOLOCK)
+            WHERE BeneficiaryID=:s AND Category='Dealer' AND AccountType=:at AND Acc_NO=:an
+        """), {"s": supp, "at": at, "an": acc_no}).scalar():
+            return jsonify({"success": False, "message": "Account No. already exists"}), 400
+
         if df == "1":
             _clear_default(supp, at)
 
@@ -721,7 +767,7 @@ def add_bank_account(supp):
             VALUES
                 ('Dealer',:s,:an,:nm,:bk,:bb,:bt,:rs,:df,:at,:usr,SYSDATETIME())
         """), {
-            "s": supp, "an": d.get("acc_no",""), "nm": d["acc_name"],
+            "s": supp, "an": acc_no, "nm": d["acc_name"],
             "bk": d["bank"], "bb": d["bank_brch"],
             "bt": d["beneficiary_type"], "rs": d["resident_status"],
             "df": df, "at": at, "usr": _uname(emp_id),
@@ -740,7 +786,14 @@ def update_bank_account(supp, acc_type, acc_no):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("save bank account")
+    if denied:
+        return denied
+
     d  = request.get_json(force=True) or {}
+    errs = [m for m in _bank_errors({**d, "acc_type": acc_type})]
+    if errs:
+        return jsonify({"success": False, "message": "\n".join(errs)}), 400
     df = _bit(d.get("is_default"))
     usr = _uname(emp_id)
 
@@ -780,6 +833,10 @@ def delete_bank_account(supp, acc_type, acc_no):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("delete bank account")
+    if denied:
+        return denied
+
     try:
         db.session.execute(text("""
             DELETE FROM BeneficiaryAccount
@@ -800,10 +857,17 @@ def get_additional(supp):
         row = db.session.execute(text(
             "SELECT BD_Area, CMO, Brand FROM CLFSUPP WITH(NOLOCK) WHERE SUPP=:s"
         ), {"s": supp}).first()
+        area = ((row[0] or "") if row else "").strip()
+        if area:
+            code = db.session.execute(text(
+                "SELECT TOP 1 CODE FROM MSTDEALERAREA WITH(NOLOCK) "
+                "WHERE CODE=:a OR LTRIM(RTRIM(DESCRIPTION))=:a ORDER BY CASE WHEN CODE=:a THEN 0 ELSE 1 END"
+            ), {"a": area}).scalar()
+            area = (code or area)
         return jsonify({
-            "bd_area": row[0] or "" if row else "",
-            "cmo":     row[1] or "" if row else "",
-            "brand":   row[2] or "" if row else "",
+            "bd_area": str(area),
+            "cmo":     str((row[1] or "") if row else "").strip(),
+            "brand":   str((row[2] or "") if row else "").strip(),
         })
     except Exception:
         current_app.logger.exception("Dealer additional get error")
@@ -815,6 +879,10 @@ def save_additional(supp):
     emp_id = session.get("emp_id")
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
+
+    denied = _require_dealer_write("save additional")
+    if denied:
+        return denied
 
     d   = request.get_json(force=True) or {}
     usr = _uname(emp_id)
@@ -887,6 +955,10 @@ def toggle_deviation(supp, dev_cd):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("update checklist")
+    if denied:
+        return denied
+
     is_check = _bit((request.get_json(force=True) or {}).get("is_check"))
     dev      = (dev_cd or "").strip()
 
@@ -922,6 +994,10 @@ def save_deviation_notes(supp):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    denied = _require_dealer_write("save deviation")
+    if denied:
+        return denied
+
     d   = request.get_json(force=True) or {}
     usr = _uname(emp_id)
     try:
@@ -933,9 +1009,9 @@ def save_deviation_notes(supp):
             WHERE SUPP=:s
         """), {
             "s":     supp,
-            "n1":    d.get("note1",""), "n2": d.get("note2",""),
-            "n3":    d.get("note3",""), "n4": d.get("note4",""),
-            "n5":    d.get("note5",""), "janji": d.get("janji",""),
+            "n1":    (d.get("note1") or "")[:250], "n2": (d.get("note2") or "")[:250],
+            "n3":    (d.get("note3") or "")[:250], "n4": (d.get("note4") or "")[:250],
+            "n5":    (d.get("note5") or "")[:250], "janji": (d.get("janji") or "")[:4000],
             "usr":   usr,
         })
         db.session.commit()
@@ -963,7 +1039,7 @@ def get_dealer_files(supp):
             if not aws_key:
                 continue
 
-            doc_key   = _to_canonical_doc_type(r["DocumentType"])
+            doc_key   = _doc_type_key(r["DocumentType"]) or OTHER_DOC_TYPE
             full_name = (r["DocumentName"] or "").strip() or os.path.basename(aws_key)
             name, ext = os.path.splitext(full_name)
 
@@ -999,18 +1075,19 @@ def upload_dealer_file(supp, doc_type):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
-    denied = _require_dealer_write("upload")
+    denied = _require_dealer_write("upload files")
     if denied:
         return denied
 
-    if doc_type not in DEALER_DOC_TYPES:
-        return jsonify({"success": False, "message": f"Unknown doc type: {doc_type}"}), 400
+    doc_type = _doc_type_key(doc_type)
+    if not doc_type:
+        return jsonify({"success": False, "message": "Unknown document type"}), 400
 
     files_list = [f for f in request.files.getlist("file") if f and f.filename]
     if not files_list:
         return jsonify({"success": False, "message": "No files selected"}), 400
 
-    legacy_type = _to_legacy_doc_type(doc_type)
+    legacy_type = doc_type
     username    = _uname(emp_id)
 
     staged = []
@@ -1068,7 +1145,7 @@ def upload_dealer_file(supp, doc_type):
 @dealer_bp.route("/dealer/<supp>/files/<int:file_id>", methods=["DELETE"])
 @login_required
 def delete_dealer_file(supp, file_id):
-    denied = _require_dealer_write("delete")
+    denied = _require_dealer_write("delete files")
     if denied:
         return denied
 
@@ -1148,6 +1225,9 @@ def save_dealer_notes(supp):
     if not emp_id:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
+    if str(session.get("accesslevel", "")).strip().upper() == "CMO":
+        return jsonify({"success": False, "message": "You do not have permission to save notes."}), 403
+
     notes_raw = (request.get_json(force=True) or {}).get("notes", "")
     notes     = re.sub(r"<[^>]+>", "", notes_raw).replace("'", "`")
     usr       = _uname(emp_id)
@@ -1159,7 +1239,7 @@ def save_dealer_notes(supp):
             WHERE SUPP=:s
         """), {"n": notes, "usr": usr, "s": supp})
         db.session.commit()
-        return jsonify({"success": True})
+        return jsonify({"success": True, "notes": notes})
     except Exception:
         db.session.rollback()
         current_app.logger.exception("Dealer notes save error")
