@@ -8,6 +8,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import text
 from app.middleware.maintenance import MaintenanceMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
+from app.middleware.csrf_guard import register_csrf_guard
 from werkzeug.exceptions import HTTPException
 from config import config
 from app.utils.helpers.daily_log_handler import DailyFileHandler
@@ -71,9 +72,10 @@ def create_app(config_name=None):
     app.config.setdefault("SESSION_COOKIE_HTTPONLY", True)
     app.config.setdefault("SESSION_COOKIE_SAMESITE", "Lax")
     app.config.setdefault("SESSION_COOKIE_SECURE", config_name == "production")
-    app.config.setdefault("PERMANENT_SESSION_LIFETIME", timedelta(hours=8))
+    app.config.setdefault("PERMANENT_SESSION_LIFETIME", timedelta(hours=3))
 
     CORS(app, origins=app.config.get("CORS_ORIGIN_WHITELIST"), supports_credentials=True)
+    register_csrf_guard(app)
 
     @app.errorhandler(HTTPException)
     def handle_http_exception(exc):
@@ -82,7 +84,8 @@ def create_app(config_name=None):
     @app.errorhandler(Exception)
     def handle_unhandled_exception(exc):
         app.logger.exception("Unhandled exception")
-        return jsonify({"success": False, "message": str(exc)}), 500
+        message = str(exc) if app.debug else "An unexpected error occurred. Please try again."
+        return jsonify({"success": False, "message": message}), 500
 
     db.init_app(app)
     

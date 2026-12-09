@@ -69,7 +69,7 @@ def _tax_defaults(npwp_type: str):
 
 _BANK_SELECT = """
     SELECT ba.Acc_NO, ba.Acc_Name, ba.Acc_Bank, ba.Acc_BankBranch,
-           ba.BeneficiaryType, ba.ResidentStatus, ba.[Default],
+           ba.BeneficiaryType, ba.ResidentStatus, ba.[Default], ba.UpdateDate,
            b.[DESC] AS bank_name,
            mc1.DESC_VALUE AS ben_type_label,
            mc2.DESC_VALUE AS res_status_label
@@ -96,6 +96,7 @@ def _load_banks(sales_no: str) -> list:
         "resident_status":  _s(r["ResidentStatus"]),
         "res_status_label": r["res_status_label"] or "",
         "is_default":       _flag(r["Default"]) == "1",
+        "last_update":      _fd(r["UpdateDate"]),
     } for r in rows]
 
 def _unset_default(beneficiary_id: str, keep_acc: str = "") -> None:
@@ -131,16 +132,21 @@ def _parse_dmy(value: str):
     except ValueError:
         return None
 
-def _save_broker_tax(sales_no: str, broker_type: str, emp_id) -> None:
+def _tax_saved(update_by) -> bool:
+    return _s(update_by) != ""
+
+def _save_broker_tax(sales_no: str, broker_type: str) -> None:
     row = db.session.execute(text(
-        "SELECT TOP 1 ISNULL(NPWP_Type,'') AS t FROM BeneficiaryTax WITH(NOLOCK) "
+        "SELECT TOP 1 ISNULL(NPWP_Type,'') AS t, ISNULL(LTRIM(RTRIM(UpdateBy)),'') AS ub FROM BeneficiaryTax WITH(NOLOCK) "
         "WHERE BeneficiaryID=:s AND Category='SALES'"
     ), {"s": sales_no}).first()
     if row is None:
         db.session.execute(text("""
-            INSERT INTO BeneficiaryTax (Category, BeneficiaryID, NPWP_Type, UpdateBy, UpdateDate)
-            VALUES ('SALES', :sno, :bt, :emp_id, SYSDATETIME())
-        """), {"sno": sales_no, "bt": broker_type, "emp_id": emp_id})
+            INSERT INTO BeneficiaryTax (Category, BeneficiaryID, NPWP_Type)
+            VALUES ('SALES', :sno, :bt)
+        """), {"sno": sales_no, "bt": broker_type})
+        return
+    if _s(row[1]):
         return
     if broker_type == "PR" and _s(row[0]) == "00":
         return
@@ -398,7 +404,7 @@ def get_edit_data(sales_no):
         tax = None
         if t:
             npwp_type = _s(t["NPWP_Type"])
-            is_saved = _s(t["TaxType"]) != ""
+            is_saved = _tax_saved(t["UpdateBy"])
             pph, rate = (_s(t["TaxType"]), _s(t["TaxRate"])) if is_saved else _tax_defaults(npwp_type)
             tax = {
                 "npwp_type":    npwp_type,
@@ -416,8 +422,8 @@ def get_edit_data(sales_no):
                 "ppnstartdate": _fd(t["DateStart"]),
                 "taxfree":      _fd(t["TFFrom"]),
                 "taxfree2":     _fd(t["TFTo"]),
-                "update_by":    _display_user(t["UpdateBy"]),
-                "lastupdate":   _fd(t["UpdateDate"]),
+                "update_by":    _display_user(t["UpdateBy"]) if is_saved else "",
+                "lastupdate":   _fd(t["UpdateDate"]) if is_saved else "",
                 "is_saved":     is_saved,
             }
 
@@ -461,9 +467,9 @@ def create_sales_entry():
 
         if f["sal_type"] == "PT":
             db.session.execute(text("""
-                INSERT INTO BeneficiaryTax (Category, BeneficiaryID, NPWP_Type, UpdateBy, UpdateDate)
-                VALUES ('SALES', :sno, :bt, :emp_id, SYSDATETIME())
-            """), {"sno": sales_no, "bt": f["broker"], "emp_id": emp_id})
+                INSERT INTO BeneficiaryTax (Category, BeneficiaryID, NPWP_Type)
+                VALUES ('SALES', :sno, :bt)
+            """), {"sno": sales_no, "bt": f["broker"]})
 
         if company:
             db.session.execute(text("""
@@ -558,10 +564,11 @@ def update_main(sales_no):
             db.session.execute(text("""
                 UPDATE BeneficiaryTax SET NPWP_Detail='1'
                 WHERE BeneficiaryID=:sno AND Category='SALES'
+                  AND ISNULL(LTRIM(RTRIM(UpdateBy)),'') = ''
             """), {"sno": sales_no})
 
         if f["sal_type"] == "PT" and f["broker"]:
-            _save_broker_tax(sales_no, f["broker"], emp_id)
+            _save_broker_tax(sales_no, f["broker"])
 
         _sync_tv_copy(sales_no, username)
 
@@ -583,6 +590,10 @@ def save_pic(sales_no):
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
     try:
+        if _broker_type(sales_no) != "PT":
+            return jsonify({"success": False,
+                            "message": "PIC is only for Broker Badan Hukum"}), 400
+
         b = request.get_json(force=True) or {}
 
         cont_name  = (b.get("cont_name")  or "").strip()
@@ -834,7 +845,6 @@ def save_tax(sales_no):
             return jsonify({"success": False, "message": "NPWP Type is required"}), 400
 
         if npwp_type != "00" and sal_type == "PR" and npwp_start:
-            from datetime import date
             if int(npwp_start) < date.today().year:
                 return jsonify({"success": False,
                                 "message": "NPWP Start cannot be earlier than current year"}), 400
@@ -844,7 +854,9 @@ def save_tax(sales_no):
         else:
             pph, rate, flatpersen, dpp = "1", "", "", "100"
 
-        if gender == "M":
+        if npwp_type != "PR":
+            npwp_detail = ""
+        elif gender == "M":
             npwp_detail = "1"
 
         npwp_no_db  = npwp_no      if npwp_type != "00" else None
@@ -868,10 +880,14 @@ def save_tax(sales_no):
 
         ppnsts_db = ppnsts if npwp_type == "PT" else None
 
-        exists = db.session.execute(text(
-            "SELECT TOP 1 1 FROM BeneficiaryTax WITH(NOLOCK) "
+        cur = db.session.execute(text(
+            "SELECT TOP 1 UpdateBy FROM BeneficiaryTax WITH(UPDLOCK) "
             "WHERE BeneficiaryID=:s AND Category='SALES'"
         ), {"s": sales_no}).first()
+        exists = cur is not None
+        if exists and _tax_saved(cur[0]):
+            db.session.rollback()
+            return jsonify({"success": False, "message": "Tax has already been saved and cannot be changed"}), 400
 
         params = {
             "sno": sales_no, "nt": npwp_type, "nn": npwp_no_db,
